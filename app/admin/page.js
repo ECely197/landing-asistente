@@ -2,9 +2,12 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
-import { auth, db, dbAsistente, dbFinance } from '@/lib/firebase';
+import { auth, authAsistente, authFinance, db, dbAsistente, dbFinance } from '@/lib/firebase';
 import {
   signInWithEmailAndPassword,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithCredential,
   signOut,
   onAuthStateChanged
 } from 'firebase/auth';
@@ -59,15 +62,30 @@ import {
   Link2
 } from 'lucide-react';
 
+const SUPER_ADMIN_EMAILS = (process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAIL || '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+
+const isAuthorizedSuperAdmin = (email) => {
+  if (SUPER_ADMIN_EMAILS.length === 0) return true;
+  return Boolean(email && SUPER_ADMIN_EMAILS.includes(String(email).trim().toLowerCase()));
+};
+
 export default function AdminPage() {
-  // Estado de Autenticación
+  // Estado de Autenticación Dual (asistente-5aefd + finance-app-83c48)
   const [user, setUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [financeUser, setFinanceUser] = useState(null);
+  const [asistenteReady, setAsistenteReady] = useState(false);
+  const [financeReady, setFinanceReady] = useState(false);
+  const authLoading = !(asistenteReady && financeReady);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isGoogleLoggingIn, setIsGoogleLoggingIn] = useState(false);
+  const [needsFinancePopup, setNeedsFinancePopup] = useState(false);
 
   // Estado del Dashboard
   const [loadingData, setLoadingData] = useState(false);
@@ -108,45 +126,77 @@ export default function AdminPage() {
   const [descripcionExpandida, setDescripcionExpandida] = useState({});
   const [copiadoJson, setCopiadoJson] = useState(false);
 
-  // 1. Escuchar estado de autenticación en Firebase (con fallback anti-bloqueo)
+  // 1. Escuchar estado de autenticación dual (authAsistente + authFinance) antes de consultar Firestore
   useEffect(() => {
-    let resolved = false;
+    let asistResolved = false;
+    let finResolved = false;
+
     const safetyTimer = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        setUser(auth?.currentUser ?? null);
-        setAuthLoading(false);
+      if (!asistResolved) {
+        asistResolved = true;
+        setUser(authAsistente?.currentUser ?? null);
+        setAsistenteReady(true);
+      }
+      if (!finResolved) {
+        finResolved = true;
+        setFinanceUser(authFinance?.currentUser ?? null);
+        setFinanceReady(true);
       }
     }, 3000);
 
-    const unsubscribe = onAuthStateChanged(
-      auth,
-      (currentUser) => {
-        resolved = true;
-        clearTimeout(safetyTimer);
-        setUser(currentUser);
-        setAuthLoading(false);
+    const unsubAsistente = onAuthStateChanged(
+      authAsistente,
+      async (currentUser) => {
+        if (currentUser && !isAuthorizedSuperAdmin(currentUser.email)) {
+          await Promise.all([signOut(authAsistente), signOut(authFinance)]).catch(() => {});
+          setUser(null);
+          setFinanceUser(null);
+          setAuthError('Acceso denegado: cuenta no autorizada');
+        } else {
+          setUser(currentUser);
+        }
+        asistResolved = true;
+        setAsistenteReady(true);
+        if (asistResolved && finResolved) clearTimeout(safetyTimer);
       },
       (err) => {
-        console.error('Error verificando sesión de Firebase:', err);
-        resolved = true;
-        clearTimeout(safetyTimer);
-        setAuthLoading(false);
+        console.error('Error verificando sesión de authAsistente:', err);
+        asistResolved = true;
+        setAsistenteReady(true);
+        if (asistResolved && finResolved) clearTimeout(safetyTimer);
+      }
+    );
+
+    const unsubFinance = onAuthStateChanged(
+      authFinance,
+      (currentFinUser) => {
+        setFinanceUser(currentFinUser);
+        if (currentFinUser) setNeedsFinancePopup(false);
+        finResolved = true;
+        setFinanceReady(true);
+        if (asistResolved && finResolved) clearTimeout(safetyTimer);
+      },
+      (err) => {
+        console.error('Error verificando sesión de authFinance:', err);
+        finResolved = true;
+        setFinanceReady(true);
+        if (asistResolved && finResolved) clearTimeout(safetyTimer);
       }
     );
 
     return () => {
       clearTimeout(safetyTimer);
-      unsubscribe();
+      unsubAsistente();
+      unsubFinance();
     };
   }, []);
 
-  // 2. Cargar datos cuando el usuario está autenticado
+  // 2. Cargar datos cuando ambos listeners confirmaron la sesión
   useEffect(() => {
-    if (user) {
+    if (!authLoading && user) {
       cargarDatosDashboard();
     }
-  }, [user]);
+  }, [authLoading, user]);
 
   // Cerrar modales con tecla Escape
   useEffect(() => {
@@ -272,13 +322,17 @@ export default function AdminPage() {
     }
   };
 
-  // Manejador de Login
+  // Manejador de Login (Correo y Contraseña)
   const handleLogin = async (e) => {
     e.preventDefault();
     setIsLoggingIn(true);
     setAuthError('');
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
+      const res = await signInWithEmailAndPassword(authAsistente, email.trim(), password);
+      if (!isAuthorizedSuperAdmin(res.user?.email)) {
+        await Promise.all([signOut(authAsistente), signOut(authFinance)]);
+        setAuthError('Acceso denegado: cuenta no autorizada');
+      }
     } catch (err) {
       console.error('Error en login:', err);
       setAuthError('Credenciales incorrectas o usuario no registrado como Super Admin.');
@@ -287,10 +341,73 @@ export default function AdminPage() {
     }
   };
 
-  // Manejador de Logout
+  // Manejador de Login Dual con Google en 1 solo Popup (asistente-5aefd + finance-app-83c48)
+  const handleGoogleLogin = async () => {
+    setIsGoogleLoggingIn(true);
+    setAuthError('');
+    setNeedsFinancePopup(false);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const result = await signInWithPopup(authAsistente, provider);
+
+      if (!isAuthorizedSuperAdmin(result.user?.email)) {
+        await Promise.all([signOut(authAsistente), signOut(authFinance)]);
+        setAuthError('Acceso denegado: cuenta no autorizada');
+        return;
+      }
+
+      const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+      if (oauthCred?.accessToken) {
+        try {
+          const financeCred = GoogleAuthProvider.credential(null, oauthCred.accessToken);
+          await signInWithCredential(authFinance, financeCred);
+          setNeedsFinancePopup(false);
+        } catch (errFinAuth) {
+          console.warn('Fallback requerido para authFinance:', errFinAuth);
+          setNeedsFinancePopup(true);
+        }
+      } else {
+        setNeedsFinancePopup(true);
+      }
+    } catch (err) {
+      console.error('Error en Google Sign-In:', err);
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        setAuthError(`No se pudo iniciar sesión con Google: ${err.message}`);
+      }
+    } finally {
+      setIsGoogleLoggingIn(false);
+    }
+  };
+
+  // Fallback seguro: conectar segunda base (authFinance) por popup directo si signInWithCredential falla
+  const handleConnectFinancePopup = async () => {
+    setIsGoogleLoggingIn(true);
+    setAuthError('');
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const resFin = await signInWithPopup(authFinance, provider);
+      if (!isAuthorizedSuperAdmin(resFin.user?.email)) {
+        await Promise.all([signOut(authAsistente), signOut(authFinance)]);
+        setAuthError('Acceso denegado: cuenta no autorizada');
+        return;
+      }
+      setNeedsFinancePopup(false);
+      mostrarToast('✅ Base de Finance conectada correctamente.');
+    } catch (err) {
+      console.error('Error conectando authFinance:', err);
+      setAuthError(`No se pudo conectar la base de Finance: ${err.message}`);
+    } finally {
+      setIsGoogleLoggingIn(false);
+    }
+  };
+
+  // Manejador de Logout Dual
   const handleLogout = async () => {
     try {
-      await signOut(auth);
+      await Promise.all([signOut(authAsistente), signOut(authFinance)]);
+      setNeedsFinancePopup(false);
     } catch (err) {
       console.error('Error al cerrar sesión:', err);
     }
@@ -791,14 +908,74 @@ export default function AdminPage() {
             </p>
           </div>
 
-          {/* Form */}
-          <form onSubmit={handleLogin} className="space-y-5">
+          {/* Google Sign-In Dual (asistente-5aefd + finance-app-83c48) */}
+          <div className="space-y-3">
             {authError && (
               <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-start gap-2.5 text-xs text-rose-300">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{authError}</span>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              disabled={isGoogleLoggingIn || isLoggingIn}
+              className="w-full py-3.5 px-4 rounded-xl bg-white hover:bg-zinc-100 text-zinc-900 font-bold text-sm shadow-lg shadow-white/5 flex items-center justify-center gap-3 transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 cursor-pointer"
+            >
+              {isGoogleLoggingIn ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin text-zinc-700" />
+                  <span>Conectando con Google...</span>
+                </>
+              ) : (
+                <>
+                  <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                    />
+                  </svg>
+                  <span>Continuar con Google</span>
+                </>
+              )}
+            </button>
+
+            {needsFinancePopup && (
+              <button
+                type="button"
+                onClick={handleConnectFinancePopup}
+                disabled={isGoogleLoggingIn}
+                className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-semibold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Conectar base de Finance</span>
+              </button>
+            )}
+          </div>
+
+          <div className="relative flex items-center">
+            <div className="flex-grow border-t border-white/10" />
+            <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
+              o con correo y contraseña
+            </span>
+            <div className="flex-grow border-t border-white/10" />
+          </div>
+
+          {/* Form */}
+          <form onSubmit={handleLogin} className="space-y-5">
 
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-zinc-300">Correo Electrónico</label>
@@ -901,6 +1078,18 @@ export default function AdminPage() {
           </div>
 
           <div className="flex items-center gap-3">
+            {!financeUser && (
+              <button
+                onClick={handleConnectFinancePopup}
+                disabled={isGoogleLoggingIn}
+                className="p-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-all flex items-center gap-2 text-xs font-semibold cursor-pointer"
+                title="Conectar sesión en la base de Finance App"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Conectar base de Finance</span>
+              </button>
+            )}
+
             <button
               onClick={cargarDatosDashboard}
               disabled={loadingData}
