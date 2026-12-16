@@ -17,6 +17,7 @@ import {
   doc,
   updateDoc,
   setDoc,
+  deleteDoc,
   query,
   where
 } from 'firebase/firestore';
@@ -59,7 +60,12 @@ import {
   ExternalLink,
   ChevronRight,
   Hash,
-  Link2
+  Link2,
+  UserPlus,
+  Trash2,
+  PauseCircle,
+  PlayCircle,
+  Database
 } from 'lucide-react';
 
 const SUPER_ADMIN_EMAILS = (process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAIL || '')
@@ -111,6 +117,19 @@ export default function AdminPage() {
 
   // Acordeón de Vendedores expandidos por ID de negocio en la tarjeta principal
   const [vendedoresExpandidos, setVendedoresExpandidos] = useState({});
+
+  // Directorio Unificado de Usuarios de Finance App (dbFinance)
+  const [directorioFinanceAbierto, setDirectorioFinanceAbierto] = useState(false);
+  const [busquedaDirectorioFinance, setBusquedaDirectorioFinance] = useState('');
+  const [filtroRolDirectorioFinance, setFiltroRolDirectorioFinance] = useState('todos');
+
+  // Modal para "+ Asignar Vendedor" a un dueño desde su tarjeta
+  const [duenoAsignandoVendedor, setDuenoAsignandoVendedor] = useState(null);
+  const [vendedorSeleccionadoUid, setVendedorSeleccionadoUid] = useState('');
+  const [vendedorCorreoInput, setVendedorCorreoInput] = useState('');
+  const [vendedorNombreInput, setVendedorNombreInput] = useState('');
+  const [busquedaVendedorFinance, setBusquedaVendedorFinance] = useState('');
+  const [guardandoVendedor, setGuardandoVendedor] = useState(false);
 
   // =========================================================================
   // ESTADOS PARA RADIOGRAFÍA DEL NEGOCIO (MODAL DETALLADO)
@@ -221,8 +240,13 @@ export default function AdminPage() {
   const cargarDatosDashboard = async () => {
     setLoadingData(true);
     try {
-      // 1. Obtener todos los clientes_saas
-      const saasSnap = await getDocs(collection(db, 'clientes_saas'));
+      // 1. Obtener todos los clientes_saas + cuentas de dbFinance en paralelo
+      const [saasSnap, invSnap, cuentasFin] = await Promise.all([
+        getDocs(collection(db, 'clientes_saas')),
+        getDocs(collection(db, 'inventario')),
+        cargarCuentasFinance()
+      ]);
+
       const todosClientes = [];
       saasSnap.forEach((docItem) => {
         todosClientes.push({
@@ -232,7 +256,6 @@ export default function AdminPage() {
       });
 
       // 2. Obtener todo el inventario
-      const invSnap = await getDocs(collection(db, 'inventario'));
       const mapaInventarioPorCliente = {};
       let granTotalValor = 0;
       let granTotalProds = 0;
@@ -269,21 +292,81 @@ export default function AdminPage() {
         valorTotal: granTotalValor
       });
 
-      // 3. Separar Dueños y Vendedores
-      const listaVendedores = todosClientes.filter(
+      // 3. Separar Dueños y Vendedores (combinando dbAsistente y vendedores en dbFinance)
+      const listaVendedoresAsistente = todosClientes.filter(
         (c) => c.rol && String(c.rol).toLowerCase().includes('vendedor')
       );
-      setVendedoresTotales(listaVendedores);
 
       const listaDuenos = todosClientes.filter(
         (c) => !c.rol || !String(c.rol).toLowerCase().includes('vendedor')
       );
 
+      const sellersFinance = (cuentasFin || []).filter((acc) => acc.role === 'seller');
+      const sellersUnificadosMap = new Map();
+
+      listaVendedoresAsistente.forEach((v) => {
+        const emailKey = (v.financeEmail || v.email || '').trim().toLowerCase();
+        const key = emailKey || `asist_${v.id}`;
+        sellersUnificadosMap.set(key, {
+          ...v,
+          nombre: v.nombre || v.name || '',
+          email: emailKey || '',
+          source: 'asistente'
+        });
+      });
+
+      sellersFinance.forEach((sf) => {
+        const emailKey = (sf.email || '').trim().toLowerCase();
+        const key = emailKey || `fin_${sf.uid}`;
+        const existing = sellersUnificadosMap.get(key);
+        if (existing) {
+          sellersUnificadosMap.set(key, {
+            ...existing,
+            uid: sf.uid || existing.uid,
+            nombre: existing.nombre || sf.name || '',
+            email: emailKey || existing.email || '',
+            businessId: sf.businessId || existing.businessId || '',
+            ownerEmail: sf.ownerEmail || existing.ownerEmail || '',
+            suscripcion_activa: existing.suscripcion_activa !== undefined ? existing.suscripcion_activa : sf.active !== false,
+            source: 'dual'
+          });
+        } else {
+          // Intentar asociar a un dueño de dbAsistente por businessId / financeUid / financeEmail
+          const ownerMatch = listaDuenos.find(
+            (d) =>
+              (sf.businessId && (String(d.financeBusinessId || '') === String(sf.businessId) || String(d.financeUid || '') === String(sf.businessId) || String(d.id) === String(sf.businessId))) ||
+              (sf.ownerEmail && String(d.financeEmail || '').toLowerCase() === String(sf.ownerEmail).toLowerCase())
+          );
+          sellersUnificadosMap.set(key, {
+            id: sf.uid,
+            uid: sf.uid,
+            nombre: sf.name || 'Vendedor',
+            email: emailKey,
+            financeEmail: emailKey,
+            businessId: sf.businessId || '',
+            ownerEmail: sf.ownerEmail || '',
+            negocio_id: ownerMatch ? String(ownerMatch.id) : '',
+            rol: 'vendedor',
+            suscripcion_activa: sf.active !== false,
+            source: 'finance'
+          });
+        }
+      });
+
+      const listaVendedoresConsolidada = Array.from(sellersUnificadosMap.values());
+      setVendedoresTotales(listaVendedoresConsolidada);
+
       // 4. Vincular cada Dueño con sus Vendedores y métricas de Inventario
       const dueñosConsolidados = listaDuenos.map((dueno) => {
         const duenoId = String(dueno.id);
-        const vendedoresVinculados = listaVendedores.filter(
-          (v) => String(v.negocio_id) === duenoId
+        const duenoBizIds = [duenoId, dueno.financeBusinessId, dueno.financeUid].filter(Boolean).map(String);
+        const duenoEmail = (dueno.financeEmail || '').trim().toLowerCase();
+
+        const vendedoresVinculados = listaVendedoresConsolidada.filter(
+          (v) =>
+            (v.negocio_id && String(v.negocio_id) === duenoId) ||
+            (v.businessId && duenoBizIds.includes(String(v.businessId))) ||
+            (duenoEmail && v.ownerEmail && String(v.ownerEmail).toLowerCase() === duenoEmail)
         );
 
         const invInfo = mapaInventarioPorCliente[duenoId] || {
@@ -486,22 +569,29 @@ export default function AdminPage() {
     }
   };
 
-  // Cargar usuarios/negocios registrados en dbFinance para el selector de vinculación
+  // Cargar TODOS los usuarios y negocios registrados en dbFinance (Directorio Unificado)
   const cargarCuentasFinance = async () => {
     setCargandoFinanceAccounts(true);
     try {
       const accountsMap = new Map();
+      const bizNameMap = new Map();
 
       try {
         const bizSnap = await getDocs(collection(dbFinance, 'businesses'));
         bizSnap.forEach((d) => {
           const data = d.data();
           const uid = data.ownerUid || d.id;
+          const bName = data.businessName || data.name || '';
+          if (bName) bizNameMap.set(d.id, bName);
           accountsMap.set(uid, {
             uid,
             businessId: d.id,
+            businessName: bName,
             email: (data.ownerEmail || data.email || '').toLowerCase(),
-            name: data.businessName || data.name || '',
+            ownerEmail: (data.ownerEmail || '').toLowerCase(),
+            name: bName,
+            role: data.role || 'owner',
+            active: data.active !== false,
             telegramChatId: data.telegramChatId || null,
           });
         });
@@ -513,23 +603,202 @@ export default function AdminPage() {
         const usersSnap = await getDocs(collection(dbFinance, 'users'));
         usersSnap.forEach((d) => {
           const data = d.data();
-          if (data.role === 'seller') return;
           const prev = accountsMap.get(d.id) || {};
+          const bId = data.businessId || prev.businessId || '';
+          const roleNorm = data.role || prev.role || 'sin asignar';
           accountsMap.set(d.id, {
             uid: d.id,
-            businessId: prev.businessId || data.businessId || d.id,
-            email: prev.email || (data.email || '').toLowerCase(),
-            name: prev.name || data.name || data.businessName || '',
-            telegramChatId: prev.telegramChatId || data.telegramChatId || null,
+            businessId: bId,
+            businessName: data.businessName || prev.businessName || bizNameMap.get(bId) || '',
+            email: (data.email || prev.email || '').toLowerCase(),
+            ownerEmail: (data.ownerEmail || prev.ownerEmail || '').toLowerCase(),
+            name: data.name || data.displayName || prev.name || data.businessName || '',
+            role: roleNorm,
+            active: data.active !== false,
+            telegramChatId: data.telegramChatId || prev.telegramChatId || null,
           });
         });
       } catch (errUsr) {
         console.warn('[FinanceApp] No se pudo listar users:', errUsr.message);
       }
 
-      setFinanceAccounts(Array.from(accountsMap.values()));
+      try {
+        const assignSnap = await getDocs(collection(dbFinance, 'sellerAssignments'));
+        assignSnap.forEach((d) => {
+          const data = d.data();
+          const emailKey = (data.email || d.id || '').toLowerCase();
+          const existingByEmail = Array.from(accountsMap.values()).find((a) => a.email === emailKey);
+          if (!existingByEmail && emailKey) {
+            accountsMap.set(`assign_${emailKey}`, {
+              uid: `assign_${emailKey}`,
+              businessId: data.businessId || '',
+              businessName: bizNameMap.get(data.businessId) || '',
+              email: emailKey,
+              ownerEmail: (data.ownerEmail || '').toLowerCase(),
+              name: data.name || emailKey.split('@')[0],
+              role: data.role || 'seller',
+              active: data.active !== false,
+              telegramChatId: null,
+              isPendingAssignment: true,
+            });
+          }
+        });
+      } catch (_) {}
+
+      const list = Array.from(accountsMap.values());
+      setFinanceAccounts(list);
+      return list;
     } finally {
       setCargandoFinanceAccounts(false);
+    }
+  };
+
+  // Asignar Vendedor a un Dueño (desde "+ Asignar Vendedor" en la tarjeta)
+  const abrirAsignarVendedor = (dueno) => {
+    setDuenoAsignandoVendedor(dueno);
+    setVendedorSeleccionadoUid('');
+    setVendedorCorreoInput('');
+    setVendedorNombreInput('');
+    setBusquedaVendedorFinance('');
+    if (financeAccounts.length === 0) {
+      cargarCuentasFinance();
+    }
+  };
+
+  const asignarVendedorADueno = async () => {
+    if (!duenoAsignandoVendedor) return;
+    const cleanEmail = vendedorCorreoInput.trim().toLowerCase();
+    if (!cleanEmail) {
+      mostrarToast('⚠️ Selecciona un usuario o escribe el correo de Finance App del vendedor.');
+      return;
+    }
+
+    setGuardandoVendedor(true);
+    try {
+      const duenoId = String(duenoAsignandoVendedor.id);
+      const targetBusinessId =
+        duenoAsignandoVendedor.financeBusinessId ||
+        duenoAsignandoVendedor.financeUid ||
+        duenoId;
+      const ownerEmail = (duenoAsignandoVendedor.financeEmail || '').trim().toLowerCase();
+      const matchedUser =
+        financeAccounts.find((a) => a.uid === vendedorSeleccionadoUid) ||
+        financeAccounts.find((a) => a.email === cleanEmail && !a.isPendingAssignment);
+
+      const sellerUid = matchedUser && !matchedUser.isPendingAssignment ? matchedUser.uid : '';
+      const sellerName =
+        vendedorNombreInput.trim() ||
+        matchedUser?.name ||
+        cleanEmail.split('@')[0] ||
+        'Vendedor';
+
+      // 1. Escribir en dbFinance (users/{sellerUid} y/o sellerAssignments/{cleanEmail})
+      const financeSellerPayload = {
+        role: 'seller',
+        businessId: targetBusinessId,
+        ownerEmail,
+        email: cleanEmail,
+        name: sellerName,
+        active: true,
+        updatedAt: new Date(),
+      };
+
+      const writes = [
+        setDoc(doc(dbFinance, 'sellerAssignments', cleanEmail), financeSellerPayload, { merge: true }),
+      ];
+
+      if (sellerUid) {
+        writes.push(
+          setDoc(doc(dbFinance, 'users', sellerUid), financeSellerPayload, { merge: true })
+        );
+      }
+
+      // 2. Actualizar también en dbAsistente para mantener contador y directorio unificado
+      const asistenteSellerId = sellerUid || `seller_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+      writes.push(
+        setDoc(
+          doc(dbAsistente, 'clientes_saas', asistenteSellerId),
+          {
+            rol: 'vendedor',
+            negocio_id: duenoId,
+            nombre: sellerName,
+            financeEmail: cleanEmail,
+            financeUid: sellerUid || null,
+            businessId: targetBusinessId,
+            suscripcion_activa: true,
+            estado: 'aprobado',
+            fecha_actualizacion: new Date(),
+          },
+          { merge: true }
+        )
+      );
+
+      const nuevoConteo = (duenoAsignandoVendedor.vendedores?.length || 0) + 1;
+      writes.push(
+        updateDoc(doc(dbAsistente, 'clientes_saas', duenoId), {
+          total_vendedores: nuevoConteo,
+          fecha_actualizacion: new Date(),
+        }).catch(() => {})
+      );
+
+      await Promise.all(writes);
+
+      mostrarToast(`✅ Vendedor "${sellerName}" asignado a ${duenoAsignandoVendedor.nombre_negocio || duenoId}`);
+      setDuenoAsignandoVendedor(null);
+      await cargarDatosDashboard();
+    } catch (err) {
+      console.error('Error al asignar vendedor:', err);
+      mostrarToast(`❌ Error al asignar vendedor: ${err.message}`);
+    } finally {
+      setGuardandoVendedor(false);
+    }
+  };
+
+  // Quitar o desvincular un vendedor de su dueño
+  const quitarVendedorDeDueno = async (dueno, vendedor) => {
+    try {
+      const duenoId = String(dueno.id);
+      const cleanEmail = (vendedor.email || vendedor.financeEmail || '').trim().toLowerCase();
+      const sellerUid = vendedor.uid || (vendedor.source !== 'asistente' ? vendedor.id : '');
+
+      const ops = [];
+      if (sellerUid && !String(sellerUid).startsWith('assign_')) {
+        ops.push(
+          setDoc(
+            doc(dbFinance, 'users', String(sellerUid)),
+            { role: 'sin asignar', businessId: '', ownerEmail: '', active: false, updatedAt: new Date() },
+            { merge: true }
+          ).catch(() => {})
+        );
+      }
+      if (cleanEmail) {
+        ops.push(deleteDoc(doc(dbFinance, 'sellerAssignments', cleanEmail)).catch(() => {}));
+      }
+      if (vendedor.id) {
+        ops.push(
+          updateDoc(doc(dbAsistente, 'clientes_saas', String(vendedor.id)), {
+            rol: 'indefinido',
+            negocio_id: '',
+            suscripcion_activa: false,
+            fecha_actualizacion: new Date(),
+          }).catch(() => {})
+        );
+      }
+
+      const nuevoConteo = Math.max(0, (dueno.vendedores?.length || 1) - 1);
+      ops.push(
+        updateDoc(doc(dbAsistente, 'clientes_saas', duenoId), {
+          total_vendedores: nuevoConteo,
+          fecha_actualizacion: new Date(),
+        }).catch(() => {})
+      );
+
+      await Promise.all(ops);
+      mostrarToast(`🗑️ Vendedor ${vendedor.nombre || cleanEmail || vendedor.id} desvinculado.`);
+      await cargarDatosDashboard();
+    } catch (err) {
+      console.error('Error quitando vendedor:', err);
+      mostrarToast(`❌ Error: ${err.message}`);
     }
   };
 
@@ -569,26 +838,33 @@ export default function AdminPage() {
       await updateDoc(docRef, payloadAsistente);
 
       // 2. Escritura sincronizada en dbFinance (finance-app-83c48)
-      const targetFinanceId = resolvedBusinessId || resolvedUid;
-      if (targetFinanceId) {
+      const targetFinanceId = resolvedBusinessId || resolvedUid || String(clienteEditando.id);
+      if (cleanFinanceEmail || resolvedUid) {
         const syncPayload = {
           telegramChatId: String(clienteEditando.id),
           asistenteTenantId: String(clienteEditando.id),
           role: 'owner',
+          businessId: targetFinanceId,
           ownerUid: resolvedUid || targetFinanceId,
+          active: true,
           ...(cleanFinanceEmail ? { ownerEmail: cleanFinanceEmail, email: cleanFinanceEmail } : {}),
           businessName: editNombre.trim() || clienteEditando.nombre_negocio || 'Mi Negocio',
           updatedAt: new Date(),
         };
 
-        await Promise.all([
+        const finWrites = [
           setDoc(doc(dbFinance, 'businesses', targetFinanceId), syncPayload, { merge: true }).catch((e) =>
             console.warn('[dbFinance] Error escribiendo businesses:', e.message)
           ),
-          setDoc(doc(dbFinance, 'users', resolvedUid || targetFinanceId), syncPayload, { merge: true }).catch((e) =>
-            console.warn('[dbFinance] Error escribiendo users:', e.message)
-          ),
-        ]);
+        ];
+        if (resolvedUid || targetFinanceId) {
+          finWrites.push(
+            setDoc(doc(dbFinance, 'users', resolvedUid || targetFinanceId), syncPayload, { merge: true }).catch((e) =>
+              console.warn('[dbFinance] Error escribiendo users:', e.message)
+            )
+          );
+        }
+        await Promise.all(finWrites);
       }
 
       // Actualizar estado local
@@ -1190,6 +1466,151 @@ export default function AdminPage() {
         </section>
 
         {/* ========================================================================= */}
+        {/* DIRECTORIO UNIFICADO: USUARIOS DE FINANCE APP (COLAPSABLE)                */}
+        {/* ========================================================================= */}
+        <section className="glass-card rounded-2xl border border-white/10 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setDirectorioFinanceAbierto((prev) => !prev)}
+            className="w-full px-5 py-4 flex items-center justify-between hover:bg-white/[0.02] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                <Database className="w-4 h-4" />
+              </div>
+              <div className="text-left">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-bold text-white">
+                    Usuarios de Finance App
+                  </h2>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                    {financeAccounts.length}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Directorio unificado de cuentas en finance-app (owners, sellers y sin asignar)
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <span className="hidden sm:inline">{directorioFinanceAbierto ? 'Ocultar' : 'Ver directorio'}</span>
+              {directorioFinanceAbierto ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </div>
+          </button>
+
+          {directorioFinanceAbierto && (
+            <div className="px-5 pb-5 pt-3 border-t border-white/10 space-y-4 bg-black/25">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-md">
+                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={busquedaDirectorioFinance}
+                    onChange={(e) => setBusquedaDirectorioFinance(e.target.value)}
+                    placeholder="Buscar por correo, nombre, negocio o UID..."
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={filtroRolDirectorioFinance}
+                    onChange={(e) => setFiltroRolDirectorioFinance(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-zinc-300 focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="todos">Todos los roles</option>
+                    <option value="owner">Dueños (owner)</option>
+                    <option value="seller">Vendedores (seller)</option>
+                    <option value="sin asignar">Sin asignar</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={cargarCuentasFinance}
+                    disabled={cargandoFinanceAccounts}
+                    className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${cargandoFinanceAccounts ? 'animate-spin text-emerald-400' : ''}`} />
+                    <span>Recargar</span>
+                  </button>
+                </div>
+              </div>
+
+              {financeAccounts.length === 0 ? (
+                <div className="p-6 rounded-xl bg-white/[0.02] border border-white/5 text-center text-xs text-zinc-500">
+                  {cargandoFinanceAccounts
+                    ? 'Consultando usuarios de dbFinance...'
+                    : 'No se encontraron usuarios en dbFinance o falta conectar la sesión de Finance.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-white/10">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-white/[0.04] text-zinc-400 uppercase tracking-wider text-[10px]">
+                        <th className="py-2.5 px-3">Usuario / Correo</th>
+                        <th className="py-2.5 px-3">Rol Actual</th>
+                        <th className="py-2.5 px-3">Negocio Asignado</th>
+                        <th className="py-2.5 px-3">Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {financeAccounts
+                        .filter((acc) => {
+                          if (filtroRolDirectorioFinance !== 'todos' && (acc.role || 'sin asignar') !== filtroRolDirectorioFinance) {
+                            return false;
+                          }
+                          const q = busquedaDirectorioFinance.trim().toLowerCase();
+                          if (!q) return true;
+                          return (
+                            (acc.email || '').includes(q) ||
+                            (acc.name || '').toLowerCase().includes(q) ||
+                            (acc.businessName || '').toLowerCase().includes(q) ||
+                            (acc.businessId || '').toLowerCase().includes(q) ||
+                            (acc.uid || '').toLowerCase().includes(q)
+                          );
+                        })
+                        .map((acc) => {
+                          const rol = acc.role || 'sin asignar';
+                          const rolBadge =
+                            rol === 'owner'
+                              ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                              : rol === 'seller'
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : 'bg-zinc-500/15 text-zinc-400 border-zinc-500/30';
+                          return (
+                            <tr key={acc.uid} className="hover:bg-white/[0.02]">
+                              <td className="py-2.5 px-3">
+                                <p className="font-semibold text-white">{acc.email || 'Sin correo'}</p>
+                                <p className="text-[11px] text-zinc-400">
+                                  {acc.name || 'Sin nombre'} · <span className="font-mono text-[10px] text-zinc-500">{acc.uid}</span>
+                                </p>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold border ${rolBadge}`}>
+                                  {rol}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-zinc-300">
+                                {acc.businessName || acc.ownerEmail || acc.businessId || (
+                                  <span className="text-zinc-500 italic">Sin negocio</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <span className={`inline-flex items-center gap-1 text-[11px] font-semibold ${acc.active ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full ${acc.active ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+                                  {acc.active ? 'Activo' : 'Inactivo'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* ========================================================================= */}
         {/* LISTADO DE CLIENTES Y GESTIÓN SAAS                                        */}
         {/* ========================================================================= */}
         <section className="space-y-4">
@@ -1399,41 +1820,74 @@ export default function AdminPage() {
                     {/* Desplegable de Vendedores Vinculados en la tarjeta principal */}
                     {estaExpandido && (
                       <div className="px-5 pb-5 pt-3 border-t border-white/5 bg-black/30 rounded-b-2xl space-y-3">
-                        <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
-                          <span>Vendedores vinculados al inventario de este negocio:</span>
-                          <span className="text-[11px] text-zinc-500">Operan con costos ocultos</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-zinc-400">
+                          <div>
+                            <span>Vendedores asignados a este dueño:</span>
+                            <span className="ml-2 text-[11px] text-zinc-500 font-normal">Operan con costos ocultos</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => abrirAsignarVendedor(cliente)}
+                            className="px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 border border-indigo-500/30 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>+ Asignar Vendedor</span>
+                          </button>
                         </div>
 
                         {cliente.vendedores && cliente.vendedores.length > 0 ? (
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                             {cliente.vendedores.map((v) => (
                               <div
-                                key={v.id}
-                                className="p-3 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between text-xs"
+                                key={v.id || v.email}
+                                className="p-3 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-2 text-xs"
                               >
-                                <div className="space-y-0.5">
-                                  <p className="font-bold text-white flex items-center gap-1.5">
-                                    <Phone className="w-3 h-3 text-indigo-400" />
-                                    <span>{v.id}</span>
+                                <div className="min-w-0 space-y-0.5">
+                                  <p className="font-bold text-white flex items-center gap-1.5 truncate">
+                                    <Users className="w-3 h-3 text-indigo-400 shrink-0" />
+                                    <span className="truncate">{v.nombre || v.name || v.id}</span>
+                                  </p>
+                                  <p className="text-[11px] text-zinc-400 truncate">
+                                    {v.email || v.financeEmail || `ID: ${v.id}`}
                                   </p>
                                   <p className="text-[10px] text-zinc-500">
-                                    Rol: Vendedor • {v.suscripcion_activa ? 'Activo' : 'Inactivo'}
+                                    Rol: Vendedor •{' '}
+                                    <span className={v.suscripcion_activa ? 'text-emerald-400' : 'text-rose-400'}>
+                                      {v.suscripcion_activa ? 'Activo' : 'Pausado'}
+                                    </span>
                                   </p>
                                 </div>
-                                <span
-                                  className={`w-2 h-2 rounded-full ${
-                                    v.suscripcion_activa ? 'bg-emerald-400' : 'bg-rose-400'
-                                  }`}
-                                />
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {v.source !== 'finance' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleSuscripcionVendedor(v.id, v.suscripcion_activa)}
+                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white cursor-pointer"
+                                      title={v.suscripcion_activa ? 'Pausar acceso' : 'Activar acceso'}
+                                    >
+                                      {v.suscripcion_activa ? (
+                                        <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
+                                      ) : (
+                                        <PlayCircle className="w-3.5 h-3.5 text-emerald-400" />
+                                      )}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => quitarVendedorDeDueno(cliente, v)}
+                                    className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 cursor-pointer"
+                                    title="Quitar vendedor"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>
                         ) : (
                           <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 text-center text-xs text-zinc-500">
-                            No hay vendedores registrados para este negocio todavía. Para vincular uno, usa el comando en el bot:
-                            <code className="ml-2 text-indigo-300 font-mono">
-                              /aprobar [ID_VENDEDOR] vendedor {cliente.id}
-                            </code>
+                            No hay vendedores asignados a este negocio todavía. Haz clic en{' '}
+                            <span className="text-indigo-300 font-semibold">+ Asignar Vendedor</span> para vincular uno desde Finance App o por correo.
                           </div>
                         )}
                       </div>
@@ -2137,6 +2591,143 @@ export default function AdminPage() {
                   )}
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: ASIGNAR VENDEDOR A DUEÑO (FINANCE APP + ASISTENTE)                 */}
+      {/* ========================================================================= */}
+      {duenoAsignandoVendedor && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-lg glass-card bg-[#0b0b12] rounded-3xl p-6 sm:p-7 border border-white/15 shadow-2xl space-y-5 my-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-white/10 pb-4">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <UserPlus className="w-5 h-5 text-indigo-400" />
+                  <span>Asignar Vendedor</span>
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Dueño: <strong className="text-white">{duenoAsignandoVendedor.nombre_negocio || duenoAsignandoVendedor.id}</strong>
+                  {duenoAsignandoVendedor.financeEmail ? ` (${duenoAsignandoVendedor.financeEmail})` : ''}
+                </p>
+              </div>
+              <button
+                onClick={() => setDuenoAsignandoVendedor(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {/* Seleccionar desde usuarios registrados en dbFinance */}
+              {financeAccounts.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-zinc-300">
+                    Elegir usuario registrado en Finance App
+                  </label>
+                  <input
+                    type="text"
+                    value={busquedaVendedorFinance}
+                    onChange={(e) => setBusquedaVendedorFinance(e.target.value)}
+                    placeholder="Buscar por correo o nombre..."
+                    className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {financeAccounts
+                      .filter((acc) => {
+                        const q = busquedaVendedorFinance.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          (acc.email || '').includes(q) ||
+                          (acc.name || '').toLowerCase().includes(q) ||
+                          (acc.uid || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((acc) => {
+                        const isSelected = vendedorSeleccionadoUid === acc.uid;
+                        return (
+                          <button
+                            key={acc.uid}
+                            type="button"
+                            onClick={() => {
+                              setVendedorSeleccionadoUid(acc.uid);
+                              setVendedorCorreoInput(acc.email || '');
+                              setVendedorNombreInput(acc.name || '');
+                            }}
+                            className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                              isSelected
+                                ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+                                : 'bg-white/[0.03] border-white/10 text-zinc-300 hover:bg-white/[0.07]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold truncate">{acc.email || acc.name || acc.uid}</p>
+                              <p className="text-[10px] text-zinc-400 truncate">
+                                {acc.name ? `${acc.name} · ` : ''}Rol actual: {acc.role || 'sin asignar'}
+                              </p>
+                            </div>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
+              {/* Datos manuales o editables */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-zinc-300">Correo en Finance App</label>
+                  <input
+                    type="email"
+                    value={vendedorCorreoInput}
+                    onChange={(e) => setVendedorCorreoInput(e.target.value)}
+                    placeholder="vendedor@correo.com"
+                    className="w-full px-3 py-2.5 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-zinc-300">Nombre del Vendedor</label>
+                  <input
+                    type="text"
+                    value={vendedorNombreInput}
+                    onChange={(e) => setVendedorNombreInput(e.target.value)}
+                    placeholder="Ej. Laura Gómez"
+                    className="w-full px-3 py-2.5 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setDuenoAsignandoVendedor(null)}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={guardandoVendedor}
+                onClick={asignarVendedorADueno}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-indigo-600/30 disabled:opacity-50 cursor-pointer"
+              >
+                {guardandoVendedor ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Asignando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Confirmar Asignación</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>
