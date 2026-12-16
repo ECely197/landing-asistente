@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
-import { auth, db } from '@/lib/firebase';
+import { auth, db, dbAsistente, dbFinance } from '@/lib/firebase';
 import {
   signInWithEmailAndPassword,
   signOut,
@@ -13,6 +13,7 @@ import {
   getDocs,
   doc,
   updateDoc,
+  setDoc,
   query,
   where
 } from 'firebase/firestore';
@@ -54,7 +55,8 @@ import {
   Layers,
   ExternalLink,
   ChevronRight,
-  Hash
+  Hash,
+  Link2
 } from 'lucide-react';
 
 export default function AdminPage() {
@@ -80,6 +82,12 @@ export default function AdminPage() {
   const [editPlan, setEditPlan] = useState('Negocio Pro');
   const [editMeses, setEditMeses] = useState(1);
   const [editNombre, setEditNombre] = useState('');
+  const [editFinanceEmail, setEditFinanceEmail] = useState('');
+  const [editFinanceUid, setEditFinanceUid] = useState('');
+  const [editFinanceBusinessId, setEditFinanceBusinessId] = useState('');
+  const [financeAccounts, setFinanceAccounts] = useState([]);
+  const [cargandoFinanceAccounts, setCargandoFinanceAccounts] = useState(false);
+  const [busquedaFinance, setBusquedaFinance] = useState('');
   const [guardandoEdicion, setGuardandoEdicion] = useState(false);
   const [toastMensaje, setToastMensaje] = useState(null);
 
@@ -100,13 +108,37 @@ export default function AdminPage() {
   const [descripcionExpandida, setDescripcionExpandida] = useState({});
   const [copiadoJson, setCopiadoJson] = useState(false);
 
-  // 1. Escuchar estado de autenticación en Firebase
+  // 1. Escuchar estado de autenticación en Firebase (con fallback anti-bloqueo)
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthLoading(false);
-    });
-    return () => unsubscribe();
+    let resolved = false;
+    const safetyTimer = setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        setUser(auth?.currentUser ?? null);
+        setAuthLoading(false);
+      }
+    }, 3000);
+
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      (currentUser) => {
+        resolved = true;
+        clearTimeout(safetyTimer);
+        setUser(currentUser);
+        setAuthLoading(false);
+      },
+      (err) => {
+        console.error('Error verificando sesión de Firebase:', err);
+        resolved = true;
+        clearTimeout(safetyTimer);
+        setAuthLoading(false);
+      }
+    );
+
+    return () => {
+      clearTimeout(safetyTimer);
+      unsubscribe();
+    };
   }, []);
 
   // 2. Cargar datos cuando el usuario está autenticado
@@ -337,18 +369,110 @@ export default function AdminPage() {
     }
   };
 
-  // Guardar Cambios en Modal de Edición
+  // Cargar usuarios/negocios registrados en dbFinance para el selector de vinculación
+  const cargarCuentasFinance = async () => {
+    setCargandoFinanceAccounts(true);
+    try {
+      const accountsMap = new Map();
+
+      try {
+        const bizSnap = await getDocs(collection(dbFinance, 'businesses'));
+        bizSnap.forEach((d) => {
+          const data = d.data();
+          const uid = data.ownerUid || d.id;
+          accountsMap.set(uid, {
+            uid,
+            businessId: d.id,
+            email: (data.ownerEmail || data.email || '').toLowerCase(),
+            name: data.businessName || data.name || '',
+            telegramChatId: data.telegramChatId || null,
+          });
+        });
+      } catch (errBiz) {
+        console.warn('[FinanceApp] No se pudo listar businesses:', errBiz.message);
+      }
+
+      try {
+        const usersSnap = await getDocs(collection(dbFinance, 'users'));
+        usersSnap.forEach((d) => {
+          const data = d.data();
+          if (data.role === 'seller') return;
+          const prev = accountsMap.get(d.id) || {};
+          accountsMap.set(d.id, {
+            uid: d.id,
+            businessId: prev.businessId || data.businessId || d.id,
+            email: prev.email || (data.email || '').toLowerCase(),
+            name: prev.name || data.name || data.businessName || '',
+            telegramChatId: prev.telegramChatId || data.telegramChatId || null,
+          });
+        });
+      } catch (errUsr) {
+        console.warn('[FinanceApp] No se pudo listar users:', errUsr.message);
+      }
+
+      setFinanceAccounts(Array.from(accountsMap.values()));
+    } finally {
+      setCargandoFinanceAccounts(false);
+    }
+  };
+
+  // Guardar Cambios en Modal de Edición (Escritura Dual Sincronizada)
   const guardarEdicionCliente = async () => {
     if (!clienteEditando) return;
     setGuardandoEdicion(true);
     try {
-      const docRef = doc(db, 'clientes_saas', String(clienteEditando.id));
-      await updateDoc(docRef, {
+      const cleanFinanceEmail = editFinanceEmail.trim().toLowerCase();
+      let resolvedUid = editFinanceUid.trim();
+      let resolvedBusinessId = editFinanceBusinessId.trim();
+
+      // Si el admin escribió un correo sin UID, intentar resolverlo desde la lista cargada
+      if (cleanFinanceEmail && !resolvedUid) {
+        const match = financeAccounts.find((a) => a.email === cleanFinanceEmail);
+        if (match) {
+          resolvedUid = match.uid;
+          resolvedBusinessId = resolvedBusinessId || match.businessId || match.uid;
+        }
+      }
+      if (resolvedUid && !resolvedBusinessId) {
+        resolvedBusinessId = resolvedUid;
+      }
+
+      const payloadAsistente = {
         nombre_negocio: editNombre.trim() || 'Sin Nombre',
         plan: editPlan,
         meses_consecutivos: Number(editMeses) || 1,
+        financeEmail: cleanFinanceEmail || null,
+        financeUid: resolvedUid || null,
+        financeBusinessId: resolvedBusinessId || null,
         fecha_actualizacion: new Date()
-      });
+      };
+
+      // 1. Escribir en dbAsistente (asistente-5aefd)
+      const docRef = doc(dbAsistente, 'clientes_saas', String(clienteEditando.id));
+      await updateDoc(docRef, payloadAsistente);
+
+      // 2. Escritura sincronizada en dbFinance (finance-app-83c48)
+      const targetFinanceId = resolvedBusinessId || resolvedUid;
+      if (targetFinanceId) {
+        const syncPayload = {
+          telegramChatId: String(clienteEditando.id),
+          asistenteTenantId: String(clienteEditando.id),
+          role: 'owner',
+          ownerUid: resolvedUid || targetFinanceId,
+          ...(cleanFinanceEmail ? { ownerEmail: cleanFinanceEmail, email: cleanFinanceEmail } : {}),
+          businessName: editNombre.trim() || clienteEditando.nombre_negocio || 'Mi Negocio',
+          updatedAt: new Date(),
+        };
+
+        await Promise.all([
+          setDoc(doc(dbFinance, 'businesses', targetFinanceId), syncPayload, { merge: true }).catch((e) =>
+            console.warn('[dbFinance] Error escribiendo businesses:', e.message)
+          ),
+          setDoc(doc(dbFinance, 'users', resolvedUid || targetFinanceId), syncPayload, { merge: true }).catch((e) =>
+            console.warn('[dbFinance] Error escribiendo users:', e.message)
+          ),
+        ]);
+      }
 
       // Actualizar estado local
       setNegocios((prev) =>
@@ -358,7 +482,10 @@ export default function AdminPage() {
                 ...n,
                 nombre_negocio: editNombre.trim() || 'Sin Nombre',
                 plan: editPlan,
-                meses_consecutivos: Number(editMeses) || 1
+                meses_consecutivos: Number(editMeses) || 1,
+                financeEmail: cleanFinanceEmail || null,
+                financeUid: resolvedUid || null,
+                financeBusinessId: resolvedBusinessId || null,
               }
             : n
         )
@@ -369,11 +496,18 @@ export default function AdminPage() {
           ...prev,
           nombre_negocio: editNombre.trim() || 'Sin Nombre',
           plan: editPlan,
-          meses_consecutivos: Number(editMeses) || 1
+          meses_consecutivos: Number(editMeses) || 1,
+          financeEmail: cleanFinanceEmail || null,
+          financeUid: resolvedUid || null,
+          financeBusinessId: resolvedBusinessId || null,
         }));
       }
 
-      mostrarToast(`✅ Negocio "${editNombre}" actualizado con éxito.`);
+      mostrarToast(
+        cleanFinanceEmail || targetFinanceId
+          ? `✅ Negocio "${editNombre}" actualizado y vinculado con Finance App.`
+          : `✅ Negocio "${editNombre}" actualizado con éxito.`
+      );
       setClienteEditando(null);
     } catch (err) {
       console.error('Error al guardar edición:', err);
@@ -388,6 +522,11 @@ export default function AdminPage() {
     setEditNombre(cliente.nombre_negocio || '');
     setEditPlan(cliente.plan || 'Negocio Pro');
     setEditMeses(cliente.meses_consecutivos || 1);
+    setEditFinanceEmail(cliente.financeEmail || '');
+    setEditFinanceUid(cliente.financeUid || '');
+    setEditFinanceBusinessId(cliente.financeBusinessId || '');
+    setBusquedaFinance('');
+    cargarCuentasFinance();
   };
 
   const toggleVendedores = (clienteId) => {
@@ -982,6 +1121,20 @@ export default function AdminPage() {
                             <span className="text-zinc-500">•</span>
                             <span>{cliente.inventario.totalUnidades} unds en stock</span>
                           </div>
+
+                          {/* Badge de Vinculación con Finance App */}
+                          {cliente.financeEmail || cliente.financeUid ? (
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-medium">
+                              <Link2 className="w-3 h-3 shrink-0" />
+                              <span className="truncate max-w-[200px]">
+                                ✓ Finance: {cliente.financeEmail || cliente.financeUid}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.03] border border-white/10 text-zinc-500 text-xs font-medium">
+                              <span>Sin vincular a Finance</span>
+                            </div>
+                          )}
 
                           {/* Costo vs Venta Estimada */}
                           <div className="flex items-center gap-2 text-xs">
@@ -1804,8 +1957,8 @@ export default function AdminPage() {
       {/* MODAL DE EDICIÓN RÁPIDA (PLAN Y MESES)                                    */}
       {/* ========================================================================= */}
       {clienteEditando && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-md glass-card bg-[#0b0b12] rounded-3xl p-6 sm:p-8 border border-white/15 shadow-2xl space-y-6">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-lg glass-card bg-[#0b0b12] rounded-3xl p-6 sm:p-7 border border-white/15 shadow-2xl space-y-5 my-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-white/10 pb-4">
               <div>
                 <h3 className="text-lg font-bold text-white">Editar Inquilino SaaS</h3>
@@ -1862,6 +2015,112 @@ export default function AdminPage() {
                 <p className="text-[11px] text-zinc-500">
                   Utilizado para premiar la lealtad y calcular estadísticas de recurrencia.
                 </p>
+              </div>
+
+              {/* Vinculación con Finance App (Conexión Dual dbFinance) */}
+              <div className="pt-3 border-t border-white/10 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Link2 className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-bold text-white uppercase tracking-wider">
+                      Vinculación con Finance App
+                    </span>
+                  </div>
+                  {(editFinanceEmail || editFinanceUid) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditFinanceEmail('');
+                        setEditFinanceUid('');
+                        setEditFinanceBusinessId('');
+                      }}
+                      className="text-[11px] text-rose-400 hover:underline cursor-pointer"
+                    >
+                      Quitar vínculo
+                    </button>
+                  )}
+                </div>
+
+                {/* Selector rápido desde dbFinance */}
+                {cargandoFinanceAccounts ? (
+                  <p className="text-xs text-zinc-400">Cargando cuentas de finance-app...</p>
+                ) : financeAccounts.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <input
+                      type="text"
+                      value={busquedaFinance}
+                      onChange={(e) => setBusquedaFinance(e.target.value)}
+                      placeholder="Buscar cuenta en Finance App..."
+                      className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                    <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                      {financeAccounts
+                        .filter((acc) => {
+                          const q = busquedaFinance.trim().toLowerCase();
+                          if (!q) return true;
+                          return (
+                            (acc.email || '').includes(q) ||
+                            (acc.name || '').toLowerCase().includes(q) ||
+                            (acc.uid || '').toLowerCase().includes(q)
+                          );
+                        })
+                        .map((acc) => {
+                          const isSelected = editFinanceUid === acc.uid;
+                          return (
+                            <button
+                              key={acc.uid}
+                              type="button"
+                              onClick={() => {
+                                setEditFinanceEmail(acc.email || '');
+                                setEditFinanceUid(acc.uid);
+                                setEditFinanceBusinessId(acc.businessId || acc.uid);
+                              }}
+                              className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                                  : 'bg-white/[0.03] border-white/10 text-zinc-300 hover:bg-white/[0.07]'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="font-semibold truncate">{acc.email || acc.name || acc.uid}</p>
+                                <p className="text-[10px] text-zinc-400 truncate">
+                                  {acc.name ? `${acc.name} · ` : ''}UID: {acc.uid}
+                                </p>
+                              </div>
+                              {isSelected && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Campos manuales / sincronizados */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-zinc-400">Correo en Finance App</label>
+                    <input
+                      type="email"
+                      value={editFinanceEmail}
+                      onChange={(e) => setEditFinanceEmail(e.target.value)}
+                      placeholder="dueno@correo.com"
+                      className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-zinc-400">UID / Business ID</label>
+                    <input
+                      type="text"
+                      value={editFinanceUid}
+                      onChange={(e) => {
+                        setEditFinanceUid(e.target.value);
+                        setEditFinanceBusinessId(e.target.value);
+                      }}
+                      placeholder="UID de Firebase Auth"
+                      className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/10 text-white text-xs font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
 
