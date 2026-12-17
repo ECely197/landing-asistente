@@ -122,6 +122,14 @@ export default function AdminPage() {
   const [directorioFinanceAbierto, setDirectorioFinanceAbierto] = useState(false);
   const [busquedaDirectorioFinance, setBusquedaDirectorioFinance] = useState('');
   const [filtroRolDirectorioFinance, setFiltroRolDirectorioFinance] = useState('todos');
+  const [errorFinanceDirectory, setErrorFinanceDirectory] = useState(null);
+
+  // Modal "+ Pre-registrar correo" en dbFinance
+  const [modalPreRegistrarFinance, setModalPreRegistrarFinance] = useState(false);
+  const [preRegEmail, setPreRegEmail] = useState('');
+  const [preRegNombre, setPreRegNombre] = useState('');
+  const [preRegRol, setPreRegRol] = useState('seller');
+  const [guardandoPreReg, setGuardandoPreReg] = useState(false);
 
   // Modal para "+ Asignar Vendedor" a un dueño desde su tarjeta
   const [duenoAsignandoVendedor, setDuenoAsignandoVendedor] = useState(null);
@@ -572,6 +580,8 @@ export default function AdminPage() {
   // Cargar TODOS los usuarios y negocios registrados en dbFinance (Directorio Unificado)
   const cargarCuentasFinance = async () => {
     setCargandoFinanceAccounts(true);
+    setErrorFinanceDirectory(null);
+    const errors = [];
     try {
       const accountsMap = new Map();
       const bizNameMap = new Map();
@@ -596,7 +606,9 @@ export default function AdminPage() {
           });
         });
       } catch (errBiz) {
-        console.warn('[FinanceApp] No se pudo listar businesses:', errBiz.message);
+        const msg = `businesses: [${errBiz.code || 'unknown'}] ${errBiz.message}`;
+        console.warn('[FinanceApp]', msg);
+        errors.push(msg);
       }
 
       try {
@@ -619,7 +631,9 @@ export default function AdminPage() {
           });
         });
       } catch (errUsr) {
-        console.warn('[FinanceApp] No se pudo listar users:', errUsr.message);
+        const msg = `users: [${errUsr.code || 'unknown'}] ${errUsr.message}`;
+        console.warn('[FinanceApp]', msg);
+        errors.push(msg);
       }
 
       try {
@@ -643,13 +657,82 @@ export default function AdminPage() {
             });
           }
         });
-      } catch (_) {}
+      } catch (errAssign) {
+        const msg = `sellerAssignments: [${errAssign.code || 'unknown'}] ${errAssign.message}`;
+        console.warn('[FinanceApp]', msg);
+      }
+
+      if (errors.length > 0) {
+        setErrorFinanceDirectory(errors.join(' | '));
+      }
 
       const list = Array.from(accountsMap.values());
       setFinanceAccounts(list);
       return list;
     } finally {
       setCargandoFinanceAccounts(false);
+    }
+  };
+
+  // Pre-registrar un correo manualmente en dbFinance (users o sellerAssignments)
+  const preRegistrarUsuarioFinance = async () => {
+    const cleanEmail = preRegEmail.trim().toLowerCase();
+    const cleanName = preRegNombre.trim() || cleanEmail.split('@')[0] || 'Usuario';
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      mostrarToast('⚠️ Ingresa un correo electrónico válido.');
+      return;
+    }
+
+    setGuardandoPreReg(true);
+    try {
+      const slug = cleanEmail.replace(/[^a-z0-9]/g, '_');
+      if (preRegRol === 'seller') {
+        await setDoc(
+          doc(dbFinance, 'sellerAssignments', cleanEmail),
+          {
+            email: cleanEmail,
+            name: cleanName,
+            role: 'seller',
+            businessId: '',
+            ownerEmail: '',
+            active: true,
+            preRegistered: true,
+            updatedAt: new Date(),
+          },
+          { merge: true }
+        );
+      } else {
+        const preDocId = `pre_${slug}`;
+        await setDoc(
+          doc(dbFinance, 'users', preDocId),
+          {
+            uid: preDocId,
+            email: cleanEmail,
+            name: cleanName,
+            displayName: cleanName,
+            businessName: cleanName,
+            role: 'owner',
+            active: true,
+            preRegistered: true,
+            updatedAt: new Date(),
+          },
+          { merge: true }
+        );
+      }
+
+      mostrarToast(`✅ Correo ${cleanEmail} pre-registrado como ${preRegRol}.`);
+      setModalPreRegistrarFinance(false);
+      setPreRegEmail('');
+      setPreRegNombre('');
+      setPreRegRol('seller');
+      await cargarCuentasFinance();
+    } catch (err) {
+      console.error('Error pre-registrando en dbFinance:', err);
+      const errMsg = `[${err.code || 'error'}] ${err.message}`;
+      setErrorFinanceDirectory(errMsg);
+      mostrarToast(`❌ Error al pre-registrar: ${errMsg}`);
+    } finally {
+      setGuardandoPreReg(false);
     }
   };
 
@@ -1531,14 +1614,45 @@ export default function AdminPage() {
                     <RefreshCw className={`w-3.5 h-3.5 ${cargandoFinanceAccounts ? 'animate-spin text-emerald-400' : ''}`} />
                     <span>Recargar</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setModalPreRegistrarFinance(true)}
+                    className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>+ Pre-registrar correo</span>
+                  </button>
                 </div>
               </div>
+
+              {errorFinanceDirectory && (
+                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-300">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                    <div>
+                      <p className="font-bold text-rose-200">Error leyendo dbFinance:</p>
+                      <p className="font-mono text-[11px] break-all mt-0.5">{errorFinanceDirectory}</p>
+                    </div>
+                  </div>
+                  {!financeUser && (
+                    <button
+                      type="button"
+                      onClick={handleConnectFinancePopup}
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Conectar base de Finance
+                    </button>
+                  )}
+                </div>
+              )}
 
               {financeAccounts.length === 0 ? (
                 <div className="p-6 rounded-xl bg-white/[0.02] border border-white/5 text-center text-xs text-zinc-500">
                   {cargandoFinanceAccounts
                     ? 'Consultando usuarios de dbFinance...'
-                    : 'No se encontraron usuarios en dbFinance o falta conectar la sesión de Finance.'}
+                    : errorFinanceDirectory
+                    ? 'Corrige el error de permisos/sesión arriba mostrado o usa "+ Pre-registrar correo".'
+                    : 'No se encontraron usuarios en dbFinance aún. Usa "+ Pre-registrar correo" o inicia sesión en finance-app.'}
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-white/10">
@@ -2591,6 +2705,97 @@ export default function AdminPage() {
                   )}
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: PRE-REGISTRAR CORREO EN FINANCE APP (dbFinance)                    */}
+      {/* ========================================================================= */}
+      {modalPreRegistrarFinance && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-md glass-card bg-[#0b0b12] rounded-3xl p-6 border border-white/15 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between border-b border-white/10 pb-4">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <UserPlus className="w-5 h-5 text-emerald-400" />
+                  <span>Pre-registrar en Finance App</span>
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Crea la ficha en dbFinance para asignarlo de inmediato
+                </p>
+              </div>
+              <button
+                onClick={() => setModalPreRegistrarFinance(false)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-300">Correo electrónico</label>
+                <input
+                  type="email"
+                  value={preRegEmail}
+                  onChange={(e) => setPreRegEmail(e.target.value)}
+                  placeholder="usuario@gmail.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-300">Nombre completo</label>
+                <input
+                  type="text"
+                  value={preRegNombre}
+                  onChange={(e) => setPreRegNombre(e.target.value)}
+                  placeholder="Ej. Carlos Pérez"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-300">Rol inicial</label>
+                <select
+                  value={preRegRol}
+                  onChange={(e) => setPreRegRol(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="seller">Vendedor (seller)</option>
+                  <option value="owner">Dueño (owner)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setModalPreRegistrarFinance(false)}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={guardandoPreReg}
+                onClick={preRegistrarUsuarioFinance}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/30 disabled:opacity-50 cursor-pointer"
+              >
+                {guardandoPreReg ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Guardando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Guardar Correo</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>
